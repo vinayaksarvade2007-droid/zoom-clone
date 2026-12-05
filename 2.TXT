@@ -1,0 +1,189 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Zoom Clone</title>
+  <style>
+    body {
+      font-family: Arial, sans-serif;
+      background: #141414;
+      color: #fff;
+      margin: 0;
+      padding: 20px;
+      text-align: center;
+    }
+    .controls {
+      margin-bottom: 20px;
+    }
+    input, button {
+      padding: 10px 14px;
+      margin: 5px;
+      border-radius: 6px;
+      border: none;
+      font-size: 14px;
+    }
+    button {
+      background: #2d8cff;
+      color: #fff;
+      cursor: pointer;
+    }
+    button.danger {
+      background: #e53935;
+    }
+    #video-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(280px, 1fr));
+      gap: 15px;
+      margin-top: 20px;
+    }
+    video {
+      width: 100%;
+      border-radius: 10px;
+      background: #000;
+    }
+  </style>
+</head>
+<body>
+  <h2>My Video Meeting App</h2>
+
+  <div class="controls">
+    <input type="text" id="roomId" placeholder="Enter Room ID (e.g. room1)" value="room1" />
+    <button id="joinBtn">Join Room</button>
+    <button id="muteBtn">Mute Mic</button>
+    <button id="camBtn">Stop Camera</button>
+  </div>
+
+  <div id="video-grid"></div>
+
+  <script src="/socket.io/socket.io.js"></script>
+  <script>
+    const socket = io();
+    const videoGrid = document.getElementById("video-grid");
+    const peers = {};
+    let localStream;
+
+    const rtcConfig = {
+      iceServers: [{ urls: "stun:stun.l.google.com:19302" }]
+    };
+
+    async function initMedia() {
+      localStream = await navigator.mediaDevices.getUserMedia({
+        video: true,
+        audio: true
+      });
+      addVideoStream("local", localStream, true);
+    }
+
+    function addVideoStream(id, stream, isMuted = false) {
+      if (document.getElementById("vid-" + id)) return;
+      const video = document.createElement("video");
+      video.id = "vid-" + id;
+      video.srcObject = stream;
+      video.autoplay = true;
+      video.playsInline = true;
+      video.muted = isMuted;
+      videoGrid.appendChild(video);
+    }
+
+    function createPeerConnection(remoteId, isInitiator) {
+      const pc = new RTCPeerConnection(rtcConfig);
+      peers[remoteId] = pc;
+
+      localStream.getTracks().forEach((track) => pc.addTrack(track, localStream));
+
+      pc.ontrack = (event) => {
+        addVideoStream(remoteId, event.streams[0], false);
+      };
+
+      pc.onicecandidate = (event) => {
+        if (event.candidate) {
+          socket.emit("ice-candidate", {
+            target: remoteId,
+            candidate: event.candidate
+          });
+        }
+      };
+
+      if (isInitiator) {
+        pc.createOffer()
+          .then((offer) => pc.setLocalDescription(offer))
+          .then(() => {
+            socket.emit("offer", {
+              target: remoteId,
+              caller: socket.id,
+              sdp: pc.localDescription
+            });
+          });
+      }
+
+      return pc;
+    }
+
+    document.getElementById("joinBtn").addEventListener("click", async () => {
+      const roomId = document.getElementById("roomId").value.trim();
+      if (!roomId) return alert("Please enter a Room ID");
+      if (!localStream) await initMedia();
+      socket.emit("join-room", roomId);
+    });
+
+    socket.on("all-users", (users) => {
+      users.forEach((userId) => createPeerConnection(userId, true));
+    });
+
+    socket.on("user-joined", (userId) => {
+      createPeerConnection(userId, false);
+    });
+
+    socket.on("offer", async ({ caller, sdp }) => {
+      if (!localStream) await initMedia();
+      const pc = createPeerConnection(caller, false);
+      await pc.setRemoteDescription(new RTCSessionDescription(sdp));
+      const answer = await pc.createAnswer();
+      await pc.setLocalDescription(answer);
+      socket.emit("answer", {
+        target: caller,
+        caller: socket.id,
+        sdp: pc.localDescription
+      });
+    });
+
+    socket.on("answer", async ({ caller, sdp }) => {
+      const pc = peers[caller];
+      if (pc) {
+        await pc.setRemoteDescription(new RTCSessionDescription(sdp));
+      }
+    });
+
+    socket.on("ice-candidate", async ({ from, candidate }) => {
+      const pc = peers[from];
+      if (pc) {
+        await pc.addIceCandidate(new RTCIceCandidate(candidate));
+      }
+    });
+
+    socket.on("user-left", (userId) => {
+      if (peers[userId]) {
+        peers[userId].close();
+        delete peers[userId];
+      }
+      const vid = document.getElementById("vid-" + userId);
+      if (vid) vid.remove();
+    });
+
+    document.getElementById("muteBtn").addEventListener("click", (e) => {
+      if (!localStream) return;
+      const audioTrack = localStream.getAudioTracks()[0];
+      audioTrack.enabled = !audioTrack.enabled;
+      e.target.textContent = audioTrack.enabled ? "Mute Mic" : "Unmute Mic";
+    });
+
+    document.getElementById("camBtn").addEventListener("click", (e) => {
+      if (!localStream) return;
+      const videoTrack = localStream.getVideoTracks()[0];
+      videoTrack.enabled = !videoTrack.enabled;
+      e.target.textContent = videoTrack.enabled ? "Stop Camera" : "Start Camera";
+    });
+  </script>
+</body>
+</html>
